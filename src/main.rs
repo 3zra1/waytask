@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 3zra1
 //! waytask — WayTask-style macro recorder/player with a GUI, for Linux (Gentoo / Wayland).
 //!
 //! Recording reads raw events from /dev/input/event* (evdev), playback injects them through

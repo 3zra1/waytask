@@ -101,4 +101,4 @@ typed in plain text, so don't record passwords or other secrets. The source is a
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+GNU GPL v3 or later, see [LICENSE](LICENSE).
