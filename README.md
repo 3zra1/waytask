@@ -1,43 +1,30 @@
 # WayTask
 
-A [TinyTask](https://www.tinytask.net/)-style macro recorder and player for Linux, built for
-**Wayland** and written in **Rust**. Record your keyboard and mouse, then replay it once, N
-times, or forever.
+A [TinyTask](https://www.tinytask.net/)-style macro recorder and player for Linux, written in
+Rust. Record your keyboard and mouse, then replay it once, N times, or forever.
 
 Wayland deliberately stops apps from seeing or injecting global input, so WayTask works one level
 lower: it reads raw events from `/dev/input` (evdev) and replays them through a virtual device on
-`/dev/uinput`. That makes it independent of the compositor (Sway, Hyprland, niri, GNOME, KDE...)
-and it works on X11 too.
+`/dev/uinput`. That is independent of the compositor, so it should work on Sway, Hyprland, niri,
+GNOME, KDE and on X11. **Tested so far on: Gentoo + niri.** Reports from other setups are welcome.
 
 ## Features
 
-- Record and replay keyboard and mouse (buttons, movement, scroll wheel)
-- Simple GUI (egui) with live status
-- Loop a set number of times, or **infinite**
-- Playback speed from 0.1x to 10x and a configurable gap between loops
-- **Customizable global keybinds**, which keep working while the window is unfocused
-- Macros saved as plain JSON; settings remembered between runs
+- Record and replay keyboard keys, media/function keys, mouse buttons, movement and scroll
+- Optional small window, or a tiny headless mode driven by hotkeys and desktop notifications
+- Loop a set number of times or **infinitely**, with speed (0.1x to 10x) and a gap between loops
+- **Customizable global keybinds** that work while the window is unfocused
+- Keyboards and mice plugged in later are picked up automatically
+- Macros and settings are saved as private (owner-only) JSON files; saves are atomic
+- Mouse paths start from a known point (top-left corner) so clicks land where they did when recorded
+- Only one instance can run at a time
 
-Default keybinds (the same as the original TinyTask):
-
-| Keys             | Action                 |
-|------------------|------------------------|
-| Ctrl+Shift+Alt+R | start / stop recording |
-| Ctrl+Shift+Alt+P | start / stop playback  |
-
-Change them any time with the **Change** buttons in the window.
-
-## Requirements
-
-- Linux with a Wayland (or X11) session
-- Kernel with `CONFIG_INPUT_EVDEV` and `CONFIG_INPUT_UINPUT`
-- Rust toolchain (stable) to build
-- Wayland/xkbcommon/OpenGL libraries (normally already present on a desktop)
+Default keybinds (the same as the original TinyTask): **Ctrl+Shift+Alt+R** record/stop and
+**Ctrl+Shift+Alt+P** play/stop.
 
 ## Setup on Gentoo
 
-1. **Kernel**: enable
-   `Device Drivers -> Input device support -> Event interface` and
+1. **Kernel**: enable `Device Drivers -> Input device support -> Event interface` and
    `Input device support -> Miscellaneous devices -> User level driver support`, then rebuild.
    If uinput is a module, load it at boot:
    - OpenRC: add `modules="uinput"` to `/etc/conf.d/modules`
@@ -46,7 +33,11 @@ Change them any time with the **Change** buttons in the window.
 
 2. **Packages**:
    ```sh
-   emerge --ask dev-lang/rust dev-libs/wayland x11-libs/libxkbcommon media-libs/mesa
+   emerge --ask dev-lang/rust
+   # window build only:
+   emerge --ask dev-libs/wayland x11-libs/libxkbcommon media-libs/mesa
+   # optional popups in headless mode:
+   emerge --ask x11-libs/libnotify
    ```
 
 3. **Permissions** (as root):
@@ -57,48 +48,66 @@ Change them any time with the **Change** buttons in the window.
    ```
    Then log out and back in so the group change applies.
 
-Other distros: install the equivalents of the above (the `input` group and the uinput rule are
-the important parts).
+Other distros need the same three things: the `input` group, the uinput rule and kernel support.
 
 ## Build and run
 
 ```sh
 git clone https://github.com/3zra1/waytask
 cd waytask
-cargo build --release
+
+cargo build --release                         # with the window
+cargo build --release --no-default-features   # tiny headless build, no GPU/GUI libraries
 ./target/release/waytask
 ```
 
-Optional: `cp target/release/waytask ~/.local/bin/` to run it as `waytask` from anywhere.
+Add `--features x11` to the first command if you also need the window on X11.
+
+Options: `--file PATH`, `--loops N` (0 = forever), `--speed X`, `--no-gui`, `--help`.
+Rebind keys in the window, or edit `~/.config/waytask/config.json`.
 
 ## Usage
 
-1. Click **Record** (or press the record keybind), do your actions, then press the record keybind
-   again to stop. Stopping with the hotkey avoids recording the click on the Stop button.
-2. Click into the target window and press the play keybind, or click **Play**. The Play button
-   waits a few seconds first (configurable) so you can click away from the WayTask window.
-3. Tick **Infinite** to loop until you stop playback with the play keybind or the Stop button.
+1. Press the record keybind (or click **Record**), do your actions, press the record keybind
+   again. Stopping with the hotkey avoids recording a click on the Stop button.
+2. Click into the target window and press the play keybind. The **Play** button waits a few
+   seconds first (configurable) so you can click away from the WayTask window.
+3. **Infinite** loops until you stop with the play keybind. "Stop playback if I press a key" is a
+   handy kill switch.
 
-Settings and the default macro live in `~/.config/waytask/` (`config.json`, `macro.json`).
-Use the **File** field with Save / Load to keep several macros.
+If replayed clicks land slightly off, adjust **Mouse scale** (a mouse with a non-default DPI is
+the usual cause).
+
+Settings and the default macro live in `~/.config/waytask/`.
 
 ## Known limits
 
-- The mouse is recorded as **relative movement**, because Wayland exposes no global cursor
-  position. Long mouse paths can drift on replay since pointer acceleration is applied again.
-  Keyboard macros and clicks are the most reliable.
-- Touchpads (absolute events) are not recorded yet; use a mouse.
-- Keyboards and mice plugged in after WayTask starts are not picked up until you restart it.
+- Wayland exposes no global cursor position. WayTask works around it by anchoring the cursor to
+  the top-left corner before every record/play and replaying relative movement. This is accurate
+  in practice but not pixel-perfect, and it makes the cursor jump to the corner. Turn it off with
+  the checkbox if you prefer.
+- Touchpads, touchscreens and taps on a Touch Bar surface are not recorded. Function/media keys
+  exposed by a Touch Bar daemon are.
 - Keybinds are not "grabbed": the keys still reach the focused app. Prefer F-keys or modifier
   combos over plain letters.
+- Games with anti-cheat may flag virtual input devices.
+- Deliberately left out to stay small (TinyTask doesn't have them either): macro editor, pause,
+  tray icon, per-macro hotkeys.
 
-## Security note
+## Security
 
-To record input WayTask reads **every** keyboard and mouse event system-wide, which is why it
-needs the `input` group (the same access a keylogger would have). Macro files store the keys you
-typed in plain text, so don't record passwords or other secrets. The source is a single file,
-`src/main.rs`, if you want to audit it.
+To record input WayTask reads **every** keyboard and mouse event system-wide, which is why it needs
+the `input` group (the same access a keylogger has), and `/dev/uinput` access lets it type into
+any window. Macro files hold everything you typed, so don't record passwords. They are written
+with owner-only permissions, and loaded files are validated (unsupported events are dropped,
+pauses are capped), but a macro from someone else is still a script: read it before you run it.
+
+## Development
+
+```sh
+cargo test
+```
 
 ## License
 
-GNU GPL v3 or later, see [LICENSE](LICENSE).
+GPL-3.0-or-later, see [LICENSE](LICENSE).

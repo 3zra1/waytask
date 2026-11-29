@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 3zra1
-//! waytask — WayTask-style macro recorder/player with a GUI, for Linux (Gentoo / Wayland).
-//!
-//! Recording reads raw events from /dev/input/event* (evdev), playback injects them through
-//! /dev/uinput, so it works on any Wayland compositor. Hotkeys are read from the same raw
-//! stream, so they work even when the window is not focused.
 
-use anyhow::{anyhow, bail, Context, Result};
-use eframe::egui;
+//! waytask - TinyTask-style macro recorder/player for Linux (Wayland and X11).
+//!
+//! Recording reads raw events from /dev/input/event* (evdev); playback injects them through
+//! /dev/uinput. Hotkeys are read from the same raw stream, so they work without window focus.
+//! The window (src/gui.rs) is an optional cargo feature; without it this is a tiny headless
+//! program controlled by hotkeys.
+
+use anyhow::{bail, Context, Result};
 use evdev::{
     uinput::{VirtualDevice, VirtualDeviceBuilder},
     AttributeSet, Device, EventType, InputEvent, Key, RelativeAxisType,
@@ -16,14 +17,18 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
+    process::Command,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, Mutex,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+#[cfg(feature = "gui")]
+mod gui;
 
 // ---- linux input constants -------------------------------------------------
 const EV_SYN: u16 = 0x00;
@@ -41,20 +46,46 @@ const META: [u16; 2] = [125, 126];
 // REL_X, REL_Y, REL_HWHEEL, REL_WHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES
 const REL_CODES: [u16; 6] = [0, 1, 6, 8, 11, 12];
 const VDEV_NAME: &str = "waytask virtual input";
+const MAX_GAP_US: u64 = 600_000_000; // longest pause kept inside a macro (10 min)
+const MAX_MACRO_BYTES: u64 = 64 * 1024 * 1024;
 
 type Ev = (u16, u16, i32); // (type, code, value)
+type Wake = Arc<dyn Fn() + Send + Sync>;
+
+const HELP: &str = "\
+waytask - macro recorder/player for Linux (Wayland and X11)
+
+USAGE: waytask [OPTIONS]
+
+  -f, --file PATH   macro file to use (default: ~/.config/waytask/macro.json)
+  -l, --loops N     play N times (0 = forever)
+  -s, --speed X     playback speed multiplier (default 1.0)
+      --no-gui      run without a window (hotkeys + desktop notifications)
+  -h, --help        show this help
+  -V, --version     show the version
+
+Default hotkeys: Ctrl+Shift+Alt+R record/stop, Ctrl+Shift+Alt+P play/stop.
+Change them in the window or in ~/.config/waytask/config.json.
+";
 
 // ---- data ------------------------------------------------------------------
 #[derive(Serialize, Deserialize, Clone)]
 struct Frame {
-    t: u64,       // microseconds since start of macro
-    e: Vec<Ev>,   // events sharing one SYN_REPORT
+    t: u64,     // microseconds since the start of the macro
+    e: Vec<Ev>, // events sharing one SYN_REPORT
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Deserialize)]
 struct Macro {
+    #[allow(dead_code)]
     version: u32,
     frames: Vec<Frame>,
+}
+
+#[derive(Serialize)]
+struct MacroRef<'a> {
+    version: u32,
+    frames: &'a [Frame],
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -104,6 +135,7 @@ impl Bind {
             key,
         }
     }
+    /// exact match: the key plus exactly these modifiers
     fn hit(&self, held: &HashSet<u16>, key: u16) -> bool {
         *self == Bind::from_held(held, key)
     }
@@ -148,11 +180,14 @@ impl Binds {
 #[serde(default)]
 struct Config {
     binds: Binds,
-    loops: u32,        // used when `infinite` is off
+    loops: u32, // used when `infinite` is off
     infinite: bool,
     speed: f64,
-    gap_ms: u64,       // pause between loops
-    gui_delay_s: u64,  // countdown when Play is started from the button
+    gap_ms: u64,        // pause between loops
+    gui_delay_s: u64,   // countdown when Play is started from the window
+    anchor: bool,       // start every record/play with the cursor slammed to the top-left corner
+    mouse_scale: f64,   // multiplier for relative mouse movement on playback
+    stop_on_input: bool, // stop playback when you press a key yourself
     macro_file: String,
 }
 impl Default for Config {
@@ -164,8 +199,21 @@ impl Default for Config {
             speed: 1.0,
             gap_ms: 50,
             gui_delay_s: 3,
+            anchor: true,
+            mouse_scale: 1.0,
+            stop_on_input: false,
             macro_file: cfg_dir().join("macro.json").to_string_lossy().into_owned(),
         }
+    }
+}
+impl Config {
+    fn clamp(&mut self) {
+        self.loops = self.loops.clamp(1, 1_000_000);
+        self.speed = if self.speed.is_finite() { self.speed.clamp(0.1, 10.0) } else { 1.0 };
+        self.mouse_scale =
+            if self.mouse_scale.is_finite() { self.mouse_scale.clamp(0.1, 5.0) } else { 1.0 };
+        self.gap_ms = self.gap_ms.min(600_000);
+        self.gui_delay_s = self.gui_delay_s.min(60);
     }
 }
 
@@ -190,7 +238,7 @@ enum Cmd {
     TogglePlay,
 }
 enum Msg {
-    Input(Instant, Vec<Ev>),
+    Input(u64, Vec<Ev>), // (kernel timestamp in microseconds, events of one SYN frame)
     Cmd(Cmd),
 }
 
@@ -203,32 +251,96 @@ fn cfg_dir() -> PathBuf {
         .join("waytask")
 }
 
-fn load_config() -> Config {
-    fs::read(cfg_dir().join("config.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+/// Atomic, owner-only write (macros contain everything you typed).
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        }
+    }
+    let tmp = path.with_extension("tmp");
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)
+}
+
+/// Returns the config and, if the file was corrupt, a note explaining what happened.
+fn load_config() -> (Config, Option<String>) {
+    let p = cfg_dir().join("config.json");
+    match fs::read(&p) {
+        Err(_) => (Config::default(), None),
+        Ok(b) => match serde_json::from_slice::<Config>(&b) {
+            Ok(mut c) => {
+                c.clamp();
+                (c, None)
+            }
+            Err(e) => {
+                let _ = fs::rename(&p, p.with_extension("json.bad"));
+                (
+                    Config::default(),
+                    Some(format!("config.json was invalid ({e}); kept as config.json.bad")),
+                )
+            }
+        },
+    }
 }
 
 fn save_config(c: &Config) -> Result<()> {
-    fs::create_dir_all(cfg_dir())?;
-    fs::write(cfg_dir().join("config.json"), serde_json::to_vec_pretty(c)?)?;
+    write_private(&cfg_dir().join("config.json"), &serde_json::to_vec_pretty(c)?)?;
     Ok(())
 }
 
 fn save_macro(frames: &[Frame], path: &str) -> Result<()> {
-    if let Some(dir) = std::path::Path::new(path).parent() {
-        fs::create_dir_all(dir)?;
-    }
-    let m = Macro { version: 1, frames: frames.to_vec() };
-    fs::write(path, serde_json::to_vec(&m)?)?;
+    let bytes = serde_json::to_vec(&MacroRef { version: 2, frames })?;
+    write_private(Path::new(path), &bytes)?;
     Ok(())
 }
 
-fn load_macro(path: &str) -> Result<Vec<Frame>> {
+/// Drop anything the virtual device can't safely replay, keep time monotonic,
+/// cap pauses, and start the clock at 0. Returns (frames, number of dropped events).
+fn sanitize(frames: Vec<Frame>) -> (Vec<Frame>, usize) {
+    let mut out = Vec::with_capacity(frames.len());
+    let mut dropped = 0usize;
+    let mut prev: Option<u64> = None;
+    let mut t_new = 0u64;
+    for f in frames {
+        let mut e = Vec::with_capacity(f.e.len());
+        for (ty, code, val) in f.e {
+            match ty {
+                EV_KEY if key_ok(code) && (val == 0 || val == 1) => e.push((ty, code, val)),
+                EV_REL if REL_CODES.contains(&code) => e.push((ty, code, val.clamp(-20_000, 20_000))),
+                _ => dropped += 1,
+            }
+        }
+        if e.is_empty() {
+            continue;
+        }
+        if let Some(p) = prev {
+            t_new += f.t.saturating_sub(p).min(MAX_GAP_US);
+        }
+        prev = Some(prev.map_or(f.t, |p| p.max(f.t)));
+        out.push(Frame { t: t_new, e });
+    }
+    (out, dropped)
+}
+
+fn load_macro(path: &str) -> Result<(Vec<Frame>, usize)> {
+    if fs::metadata(path)?.len() > MAX_MACRO_BYTES {
+        bail!("macro file is larger than 64 MB");
+    }
     let m: Macro = serde_json::from_slice(&fs::read(path)?)
         .with_context(|| format!("bad macro file {path}"))?;
-    Ok(m.frames)
+    Ok(sanitize(m.frames))
 }
 
 // ---- helpers ---------------------------------------------------------------
@@ -236,8 +348,13 @@ fn is_mod(c: u16) -> bool {
     CTRL.contains(&c) || SHIFT.contains(&c) || ALT.contains(&c) || META.contains(&c)
 }
 
+/// keyboard keys, media/special keys and the eight mouse buttons
 fn key_ok(c: u16) -> bool {
-    (1..=248).contains(&c) || (0x110..=0x117).contains(&c) // keyboard keys + mouse buttons
+    (1..=248).contains(&c) || (0x110..=0x117).contains(&c) || (0x160..=0x2ff).contains(&c)
+}
+
+fn now_us() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64)
 }
 
 /// The ONE place that builds an InputEvent. evdev 0.12 takes an `EventType`.
@@ -259,20 +376,53 @@ fn wait_until(deadline: Instant, stop: &AtomicBool) -> bool {
     }
 }
 
+fn notify(msg: &str) {
+    let msg = msg.to_string();
+    thread::spawn(move || {
+        let _ = Command::new("notify-send")
+            .args(["-a", "waytask", "-t", "1500", "WayTask", &msg])
+            .status();
+    });
+}
+
+/// Update the status line everywhere: shared state, stderr, desktop popup (headless), window.
+fn announce(shared: &Mutex<Shared>, wake: &Wake, headless: bool, m: &str) {
+    shared.lock().unwrap().msg = m.to_string();
+    eprintln!("[waytask] {m}");
+    if headless {
+        notify(m);
+    }
+    wake();
+}
+
+/// Slam the cursor into the top-left corner so mouse paths always start from a known point.
+fn slam_to_corner(vdev: &Mutex<VirtualDevice>) {
+    for _ in 0..40 {
+        let _ = vdev
+            .lock()
+            .unwrap()
+            .emit(&[mk_event(EV_REL, 0, -1000), mk_event(EV_REL, 1, -1000)]);
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
 // ---- recording -------------------------------------------------------------
 struct Recording {
-    start: Instant,
+    min_ts: u64, // ignore events older than this (e.g. while the cursor was being anchored)
     frames: Vec<Frame>,
     pressed: HashSet<u16>,
-    press_idx: HashMap<u16, usize>, // frame index of the latest press of modifiers / left button
+    press_idx: HashMap<u16, (usize, u64)>, // latest press of modifiers / left button: (frame, ts)
 }
 
 impl Recording {
-    fn new(start: Instant) -> Self {
-        Self { start, frames: vec![], pressed: HashSet::new(), press_idx: HashMap::new() }
+    fn new(min_ts: u64) -> Self {
+        Self { min_ts, frames: vec![], pressed: HashSet::new(), press_idx: HashMap::new() }
     }
 
-    fn push(&mut self, at: Instant, evs: &[Ev]) {
+    fn push(&mut self, ts: u64, evs: &[Ev]) {
+        if ts < self.min_ts {
+            return;
+        }
         let mut keep = Vec::with_capacity(evs.len());
         for &(ty, code, val) in evs {
             if ty == EV_KEY {
@@ -280,7 +430,7 @@ impl Recording {
                     1 => {
                         self.pressed.insert(code);
                         if is_mod(code) || code == BTN_LEFT {
-                            self.press_idx.insert(code, self.frames.len());
+                            self.press_idx.insert(code, (self.frames.len(), ts));
                         }
                     }
                     // drop releases of keys that were already down when recording began
@@ -295,24 +445,26 @@ impl Recording {
             keep.push((ty, code, val));
         }
         if !keep.is_empty() {
-            let t = at.duration_since(self.start).as_micros() as u64;
-            self.frames.push(Frame { t, e: keep });
+            self.frames.push(Frame { t: ts, e: keep });
         }
     }
 
     /// Cut off the stop gesture, release anything still held, start the clock at 0.
     /// `via_gui`: stopped with the Stop button, so cut the click on that button.
-    /// Otherwise: cut the modifiers of the stop hotkey.
-    fn finish(mut self, held: &HashSet<u16>, via_gui: bool) -> Vec<Frame> {
+    /// Otherwise cut the modifiers of the stop hotkey, but only ones pressed in the last
+    /// two seconds, so a modifier you held on purpose doesn't wipe the whole recording.
+    fn finish(mut self, held: &HashSet<u16>, stop_ts: u64, via_gui: bool) -> Vec<Frame> {
+        let len = self.frames.len();
         let cut = if via_gui {
-            self.press_idx.get(&BTN_LEFT).copied().unwrap_or(self.frames.len())
+            self.press_idx.get(&BTN_LEFT).map_or(len, |p| p.0)
         } else {
             held.iter()
                 .filter(|c| is_mod(**c))
                 .filter_map(|c| self.press_idx.get(c))
+                .filter(|p| stop_ts.saturating_sub(p.1) <= 2_000_000)
+                .map(|p| p.0)
                 .min()
-                .copied()
-                .unwrap_or(self.frames.len())
+                .unwrap_or(len)
         };
         self.frames.truncate(cut);
 
@@ -341,26 +493,48 @@ impl Recording {
     }
 }
 
-fn spawn_reader(mut dev: Device, tx: mpsc::Sender<Msg>) {
+// ---- devices (with hotplug) ------------------------------------------------
+/// keyboards (incl. function-key rows like Touch Bar daemons expose) and mice
+fn wants(dev: &Device) -> bool {
+    let kb = dev.supported_keys().map_or(false, |k| {
+        k.contains(Key::KEY_A) || k.contains(Key::KEY_F1) || k.contains(Key::KEY_VOLUMEUP)
+    });
+    let mouse = dev
+        .supported_relative_axes()
+        .map_or(false, |r| r.contains(RelativeAxisType::REL_X));
+    kb || mouse
+}
+
+fn spawn_reader(
+    mut dev: Device,
+    path: PathBuf,
+    tx: mpsc::Sender<Msg>,
+    known: Arc<Mutex<HashSet<PathBuf>>>,
+) {
     thread::spawn(move || {
         let mut cur: Vec<Ev> = Vec::new();
-        loop {
+        'outer: loop {
             let events = match dev.fetch_events() {
                 Ok(it) => it,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(5));
                     continue;
                 }
-                Err(_) => return, // device unplugged
+                Err(_) => break, // device unplugged
             };
             for ev in events {
                 let (ty, code, val) = (ev.event_type().0, ev.code(), ev.value());
                 match ty {
                     EV_SYN if code == SYN_REPORT => {
-                        if !cur.is_empty()
-                            && tx.send(Msg::Input(Instant::now(), std::mem::take(&mut cur))).is_err()
-                        {
-                            return;
+                        if !cur.is_empty() {
+                            // use the kernel's timestamp, not the time we got around to reading
+                            let ts = ev
+                                .timestamp()
+                                .duration_since(UNIX_EPOCH)
+                                .map_or_else(|_| now_us(), |d| d.as_micros() as u64);
+                            if tx.send(Msg::Input(ts, std::mem::take(&mut cur))).is_err() {
+                                break 'outer;
+                            }
                         }
                     }
                     EV_KEY if val != 2 && key_ok(code) => cur.push((ty, code, val)),
@@ -369,13 +543,48 @@ fn spawn_reader(mut dev: Device, tx: mpsc::Sender<Msg>) {
                 }
             }
         }
+        known.lock().unwrap().remove(&path); // let the scanner pick it up again if it returns
     });
+}
+
+/// Open any new keyboard/mouse. Returns how many were added.
+fn scan(tx: &mpsc::Sender<Msg>, known: &Arc<Mutex<HashSet<PathBuf>>>) -> usize {
+    let Ok(rd) = fs::read_dir("/dev/input") else { return 0 };
+    let present: HashSet<PathBuf> = rd
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name().and_then(|n| n.to_str()).map_or(false, |n| n.starts_with("event"))
+        })
+        .collect();
+    let mut k = known.lock().unwrap();
+    k.retain(|p| present.contains(p)); // node numbers get reused by other devices
+    let mut added = 0;
+    for p in present {
+        if k.contains(&p) {
+            continue;
+        }
+        match Device::open(&p) {
+            Err(_) => {} // not readable (yet): try again on the next scan
+            Ok(dev) => {
+                k.insert(p.clone());
+                let name = dev.name().unwrap_or("?").to_string();
+                if name.starts_with(VDEV_NAME) || !wants(&dev) {
+                    continue;
+                }
+                eprintln!("watching {}  ({name})", p.display());
+                spawn_reader(dev, p, tx.clone(), known.clone());
+                added += 1;
+            }
+        }
+    }
+    added
 }
 
 // ---- playback --------------------------------------------------------------
 fn make_vdev() -> Result<VirtualDevice> {
     let mut keys = AttributeSet::<Key>::new();
-    for c in (1u16..=248).chain(0x110..=0x117) {
+    for c in (1u16..=248).chain(0x110..=0x117).chain(0x160..=0x2ff) {
         keys.insert(Key::new(c));
     }
     let mut rel = AttributeSet::<RelativeAxisType>::new();
@@ -391,28 +600,41 @@ fn make_vdev() -> Result<VirtualDevice> {
         .context("cannot create the virtual input device")
 }
 
-#[allow(clippy::too_many_arguments)]
-fn play(
+struct PlayArgs {
     shared: Arc<Mutex<Shared>>,
     vdev: Arc<Mutex<VirtualDevice>>,
     frames: Arc<Vec<Frame>>,
     loops: u32, // 0 = infinite
     speed: f64,
     gap_ms: u64,
-    start_delay: Duration,
+    delay: Duration,
+    scale: f64,
+    anchor: bool,
     stop: Arc<AtomicBool>,
-    ctx: egui::Context,
-) {
+    wake: Wake,
+    headless: bool,
+}
+
+fn play(a: PlayArgs) {
     let mut down: HashSet<u16> = HashSet::new();
     let mut done = 0u32;
-    if wait_until(Instant::now() + start_delay + Duration::from_millis(150), &stop) {
+    let mut err: Option<String> = None;
+
+    if wait_until(Instant::now() + a.delay + Duration::from_millis(150), &a.stop) {
         'run: loop {
-            shared.lock().unwrap().iter = done + 1;
-            ctx.request_repaint();
+            a.shared.lock().unwrap().iter = done + 1;
+            (a.wake)();
+            if a.anchor {
+                slam_to_corner(&a.vdev);
+                if !wait_until(Instant::now() + Duration::from_millis(30), &a.stop) {
+                    break;
+                }
+            }
             let t0 = Instant::now();
-            for f in frames.iter() {
-                let due = t0 + Duration::from_micros((f.t as f64 / speed) as u64);
-                if !wait_until(due, &stop) {
+            let mut acc = [0.0f64; 2];
+            for f in a.frames.iter() {
+                let due = t0 + Duration::from_micros((f.t as f64 / a.speed) as u64);
+                if !wait_until(due, &a.stop) {
                     break 'run;
                 }
                 let mut batch = Vec::with_capacity(f.e.len());
@@ -424,64 +646,109 @@ fn play(
                             down.remove(&code);
                         }
                     }
-                    batch.push(mk_event(ty, code, val));
+                    if ty == EV_REL && code < 2 && a.scale != 1.0 {
+                        // scale mouse movement, carrying the fraction so nothing is lost
+                        let i = code as usize;
+                        acc[i] += val as f64 * a.scale;
+                        let v = acc[i].trunc();
+                        acc[i] -= v;
+                        if v != 0.0 {
+                            batch.push(mk_event(ty, code, v as i32));
+                        }
+                    } else {
+                        batch.push(mk_event(ty, code, val));
+                    }
+                }
+                if batch.is_empty() {
+                    continue;
                 }
                 // emit() appends the SYN_REPORT for us
-                if vdev.lock().unwrap().emit(&batch).is_err() {
+                if let Err(e) = a.vdev.lock().unwrap().emit(&batch) {
+                    err = Some(e.to_string());
                     break 'run;
                 }
             }
             done += 1;
-            if loops != 0 && done >= loops {
+            if a.loops != 0 && done >= a.loops {
                 break;
             }
-            if !wait_until(Instant::now() + Duration::from_millis(gap_ms), &stop) {
+            if !wait_until(Instant::now() + Duration::from_millis(a.gap_ms), &a.stop) {
                 break;
             }
         }
     }
+
     // never leave a key stuck down
     if !down.is_empty() {
         let ups: Vec<InputEvent> = down.iter().map(|&c| mk_event(EV_KEY, c, 0)).collect();
-        let _ = vdev.lock().unwrap().emit(&ups);
+        let _ = a.vdev.lock().unwrap().emit(&ups);
     }
-    let stopped = stop.load(Ordering::SeqCst);
-    let mut s = shared.lock().unwrap();
-    s.status = Status::Idle;
-    s.msg = if stopped { "Playback stopped".into() } else { "Playback finished".into() };
-    drop(s);
-    ctx.request_repaint();
+    let stopped = a.stop.load(Ordering::SeqCst);
+    let m = match err {
+        Some(e) => format!("Playback failed: {e}"),
+        None if stopped => "Playback stopped".to_string(),
+        None => "Playback finished".to_string(),
+    };
+    a.shared.lock().unwrap().status = Status::Idle;
+    announce(&a.shared, &a.wake, a.headless, &m);
 }
 
 // ---- engine (input thread) -------------------------------------------------
 struct Engine {
     shared: Arc<Mutex<Shared>>,
     vdev: Arc<Mutex<VirtualDevice>>,
-    ctx: egui::Context,
+    wake: Wake,
+    headless: bool,
     held: HashSet<u16>,
     rec: Option<Recording>,
-    pending_play: Option<Duration>, // Some(start delay) until the modifiers are released
+    pending_play: Option<(Duration, Instant)>, // (start delay, give-up deadline)
     stop: Arc<AtomicBool>,
 }
 
 impl Engine {
+    fn new(shared: Arc<Mutex<Shared>>, vdev: Arc<Mutex<VirtualDevice>>, wake: Wake, headless: bool) -> Self {
+        Engine {
+            shared,
+            vdev,
+            wake,
+            headless,
+            held: HashSet::new(),
+            rec: None,
+            pending_play: None,
+            stop: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
     fn run(mut self, rx: mpsc::Receiver<Msg>) {
-        while let Ok(msg) = rx.recv() {
+        loop {
+            // only wake up on a timer while a playback start is waiting on modifier keys
+            let msg = if self.pending_play.is_some() {
+                match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(m) => Some(m),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(_) => break,
+                }
+            } else {
+                match rx.recv() {
+                    Ok(m) => Some(m),
+                    Err(_) => break,
+                }
+            };
             match msg {
-                Msg::Input(at, evs) => self.on_input(at, evs),
-                Msg::Cmd(Cmd::ToggleRecord) => self.toggle_record(Instant::now(), true),
-                Msg::Cmd(Cmd::TogglePlay) => self.toggle_play(true),
+                Some(Msg::Input(ts, evs)) => self.on_input(ts, evs),
+                Some(Msg::Cmd(Cmd::ToggleRecord)) => self.toggle_record(0, true),
+                Some(Msg::Cmd(Cmd::TogglePlay)) => self.toggle_play(true),
+                None => {}
             }
             self.maybe_start_play();
         }
     }
 
     fn say(&self, m: &str) {
-        self.shared.lock().unwrap().msg = m.to_string();
-        self.ctx.request_repaint();
+        announce(&self.shared, &self.wake, self.headless, m);
     }
 
-    fn on_input(&mut self, at: Instant, evs: Vec<Ev>) {
+    fn on_input(&mut self, ts: u64, evs: Vec<Ev>) {
         let mut downs: Vec<u16> = Vec::new();
         for &(ty, code, val) in &evs {
             if ty != EV_KEY {
@@ -499,8 +766,7 @@ impl Engine {
             }
         }
 
-        let mut action = None;
-        {
+        let (action, status, stop_on_input) = {
             let mut s = self.shared.lock().unwrap();
             // keybind capture: the next non-modifier keyboard key becomes the new bind
             if let Some(act) = s.capture {
@@ -517,11 +783,11 @@ impl Engine {
                             s.msg = format!("{} set to {}", act.name(), b.label());
                         }
                     }
-                    drop(s);
-                    self.ctx.request_repaint();
+                    (self.wake)();
                 }
                 return;
             }
+            let mut action = None;
             for &k in &downs {
                 if s.cfg.binds.record.hit(&self.held, k) {
                     action = Some(Action::Record);
@@ -529,52 +795,60 @@ impl Engine {
                     action = Some(Action::Play);
                 }
             }
-        }
+            (action, s.status, s.cfg.stop_on_input)
+        };
 
         match action {
-            Some(Action::Record) => self.toggle_record(at, false),
+            Some(Action::Record) => self.toggle_record(ts, false),
             Some(Action::Play) => self.toggle_play(false),
             None => {
-                if let Some(r) = self.rec.as_mut() {
-                    r.push(at, &evs);
+                if status == Status::Playing && stop_on_input && !downs.is_empty() {
+                    self.stop.store(true, Ordering::SeqCst);
+                    self.say("Stopping: you pressed a key");
+                } else if let Some(r) = self.rec.as_mut() {
+                    r.push(ts, &evs);
                 }
             }
         }
     }
 
-    fn toggle_record(&mut self, at: Instant, via_gui: bool) {
+    fn toggle_record(&mut self, ts: u64, via_gui: bool) {
         let status = self.shared.lock().unwrap().status;
         match status {
             Status::Playing => self.say("Stop playback first"),
             Status::Idle => {
-                self.rec = Some(Recording::new(at));
-                let mut s = self.shared.lock().unwrap();
-                s.status = Status::Recording;
-                s.msg = "Recording...".into();
-                drop(s);
-                self.ctx.request_repaint();
+                let anchor = self.shared.lock().unwrap().cfg.anchor;
+                let mut min_ts = 0;
+                if anchor {
+                    slam_to_corner(&self.vdev);
+                    thread::sleep(Duration::from_millis(100));
+                    min_ts = now_us();
+                }
+                self.rec = Some(Recording::new(min_ts));
+                self.shared.lock().unwrap().status = Status::Recording;
+                self.say("Recording...");
             }
             Status::Recording => {
                 let frames = self
                     .rec
                     .take()
-                    .map(|r| r.finish(&self.held, via_gui))
+                    .map(|r| r.finish(&self.held, ts, via_gui))
                     .unwrap_or_default();
-                let mut s = self.shared.lock().unwrap();
-                s.status = Status::Idle;
-                if frames.is_empty() {
-                    s.msg = "Nothing recorded".into();
-                } else {
-                    let n = frames.len();
-                    s.frames = Arc::new(frames);
-                    let msg = match save_macro(&s.frames, &s.cfg.macro_file) {
-                        Ok(()) => format!("Recorded {n} frames, saved to {}", s.cfg.macro_file),
-                        Err(e) => format!("Recorded {n} frames (save failed: {e})"),
-                    };
-                    s.msg = msg;
-                }
-                drop(s);
-                self.ctx.request_repaint();
+                let msg = {
+                    let mut s = self.shared.lock().unwrap();
+                    s.status = Status::Idle;
+                    if frames.is_empty() {
+                        "Nothing recorded".to_string()
+                    } else {
+                        let n = frames.len();
+                        s.frames = Arc::new(frames);
+                        match save_macro(&s.frames, &s.cfg.macro_file) {
+                            Ok(()) => format!("Recorded {n} frames, saved to {}", s.cfg.macro_file),
+                            Err(e) => format!("Recorded {n} frames (save failed: {e})"),
+                        }
+                    }
+                };
+                self.say(&msg);
             }
         }
     }
@@ -595,245 +869,222 @@ impl Engine {
                 if empty {
                     self.say("No macro yet - record one first");
                 } else {
-                    // wait for the hotkey's modifiers to be released (maybe_start_play)
-                    self.pending_play =
-                        Some(if from_gui { Duration::from_secs(delay) } else { Duration::ZERO });
+                    let d = if from_gui { Duration::from_secs(delay) } else { Duration::ZERO };
+                    self.pending_play = Some((d, Instant::now() + Duration::from_secs(5)));
                 }
             }
         }
     }
 
+    /// Start a queued playback once the hotkey's modifiers have been released, so they
+    /// don't mix into the macro. Gives up after 5 s if a modifier stays held.
     fn maybe_start_play(&mut self) {
-        if self.pending_play.is_none() || self.held.iter().any(|&c| is_mod(c)) {
+        let Some((delay, deadline)) = self.pending_play else { return };
+        if self.held.iter().any(|&c| is_mod(c)) {
+            if Instant::now() > deadline {
+                self.pending_play = None;
+                self.say("Release Ctrl/Shift/Alt/Super to start playback");
+            }
             return;
         }
-        let delay = self.pending_play.take().unwrap_or_default();
-        let (frames, loops, speed, gap) = {
+        self.pending_play = None;
+        let args = {
             let mut s = self.shared.lock().unwrap();
             s.status = Status::Playing;
             s.iter = 0;
-            s.msg = "Playing...".into();
-            (
-                s.frames.clone(),
-                if s.cfg.infinite { 0 } else { s.cfg.loops.max(1) },
-                s.cfg.speed.max(0.01),
-                s.cfg.gap_ms,
-            )
+            self.stop.store(false, Ordering::SeqCst);
+            PlayArgs {
+                shared: self.shared.clone(),
+                vdev: self.vdev.clone(),
+                frames: s.frames.clone(),
+                loops: if s.cfg.infinite { 0 } else { s.cfg.loops.max(1) },
+                speed: s.cfg.speed.max(0.01),
+                gap_ms: s.cfg.gap_ms,
+                delay,
+                scale: s.cfg.mouse_scale,
+                anchor: s.cfg.anchor,
+                stop: self.stop.clone(),
+                wake: self.wake.clone(),
+                headless: self.headless,
+            }
         };
-        self.stop.store(false, Ordering::SeqCst);
-        self.ctx.request_repaint();
-        let (shared, vdev, stop, ctx) =
-            (self.shared.clone(), self.vdev.clone(), self.stop.clone(), self.ctx.clone());
-        thread::spawn(move || play(shared, vdev, frames, loops, speed, gap, delay, stop, ctx));
+        self.say("Playing...");
+        thread::spawn(move || play(args));
     }
 }
 
-// ---- gui -------------------------------------------------------------------
-struct App {
-    shared: Arc<Mutex<Shared>>,
-    tx: mpsc::Sender<Msg>,
-    last_cfg: String,
+// ---- startup ---------------------------------------------------------------
+struct Opts {
+    no_gui: bool,
+    file: Option<String>,
+    loops: Option<u32>,
+    speed: Option<f64>,
 }
 
-impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let mut guard = self.shared.lock().unwrap();
-        let s = &mut *guard;
-
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("WayTask");
-
-            let (txt, col) = match s.status {
-                Status::Idle => ("Idle".to_string(), egui::Color32::GRAY),
-                Status::Recording => ("Recording".to_string(), egui::Color32::from_rgb(230, 70, 70)),
-                Status::Playing => {
-                    let t = if s.iter == 0 {
-                        "Playing - starting...".to_string()
-                    } else if s.cfg.infinite {
-                        format!("Playing - loop {} (infinite)", s.iter)
-                    } else {
-                        format!("Playing - loop {} of {}", s.iter, s.cfg.loops)
-                    };
-                    (t, egui::Color32::from_rgb(70, 190, 100))
-                }
-            };
-            ui.label(egui::RichText::new(txt).color(col).strong());
-            ui.add_space(6.0);
-
-            ui.horizontal(|ui| {
-                let rec_label = if s.status == Status::Recording { "Stop recording" } else { "Record" };
-                if ui
-                    .add_enabled(s.status != Status::Playing, egui::Button::new(rec_label))
-                    .clicked()
-                {
-                    let _ = self.tx.send(Msg::Cmd(Cmd::ToggleRecord));
-                }
-                let play_label = if s.status == Status::Playing { "Stop playback" } else { "Play" };
-                if ui
-                    .add_enabled(s.status != Status::Recording, egui::Button::new(play_label))
-                    .clicked()
-                {
-                    let _ = self.tx.send(Msg::Cmd(Cmd::TogglePlay));
-                }
-            });
-
-            ui.separator();
-            ui.strong("Playback");
-            egui::Grid::new("opts").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                ui.label("Loops");
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut s.cfg.infinite, "Infinite");
-                    ui.add_enabled(
-                        !s.cfg.infinite,
-                        egui::DragValue::new(&mut s.cfg.loops).range(1..=1_000_000),
-                    );
-                });
-                ui.end_row();
-
-                ui.label("Speed");
-                ui.add(egui::Slider::new(&mut s.cfg.speed, 0.1..=10.0).logarithmic(true).suffix("x"));
-                ui.end_row();
-
-                ui.label("Gap between loops");
-                ui.add(egui::DragValue::new(&mut s.cfg.gap_ms).range(0..=60_000).suffix(" ms"));
-                ui.end_row();
-
-                ui.label("Start delay (Play button)");
-                ui.add(egui::DragValue::new(&mut s.cfg.gui_delay_s).range(0..=60).suffix(" s"));
-                ui.end_row();
-            });
-
-            ui.separator();
-            ui.strong("Keybinds (work even when this window is not focused)");
-            for act in [Action::Record, Action::Play] {
-                ui.horizontal(|ui| {
-                    ui.label(format!("{}:", act.name()));
-                    if s.capture == Some(act) {
-                        ui.label("press the new combo... (Esc cancels)");
-                    } else {
-                        ui.monospace(s.cfg.binds.get(act).label());
-                        if ui
-                            .add_enabled(s.status == Status::Idle, egui::Button::new("Change"))
-                            .clicked()
-                        {
-                            s.capture = Some(act);
-                            s.msg = "Press the new key combo".into();
-                        }
-                    }
-                });
+fn parse_args() -> Result<Opts> {
+    let mut o = Opts { no_gui: false, file: None, loops: None, speed: None };
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-h" | "--help" => {
+                print!("{HELP}");
+                std::process::exit(0);
             }
-            if ui.button("Reset keybinds").clicked() {
-                s.cfg.binds = Binds::default();
+            "-V" | "--version" => {
+                println!("waytask {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
             }
-
-            ui.separator();
-            ui.strong("Macro");
-            let secs = s.frames.last().map_or(0, |f| f.t) as f64 / 1e6;
-            ui.label(format!("{} frames, {:.1} s long", s.frames.len(), secs));
-            ui.horizontal(|ui| {
-                ui.label("File:");
-                ui.text_edit_singleline(&mut s.cfg.macro_file);
-            });
-            ui.horizontal(|ui| {
-                if ui.button("Save").clicked() {
-                    s.msg = match save_macro(&s.frames, &s.cfg.macro_file) {
-                        Ok(()) => "Saved".to_string(),
-                        Err(e) => format!("Save failed: {e}"),
-                    };
-                }
-                if ui.button("Load").clicked() {
-                    match load_macro(&s.cfg.macro_file) {
-                        Ok(f) => {
-                            s.msg = format!("Loaded {} frames", f.len());
-                            s.frames = Arc::new(f);
-                        }
-                        Err(e) => s.msg = format!("Load failed: {e}"),
-                    }
-                }
-                if ui.button("Clear").clicked() && s.status == Status::Idle {
-                    s.frames = Arc::new(Vec::new());
-                    s.msg = "Cleared".into();
-                }
-            });
-
-            ui.separator();
-            ui.label(s.msg.as_str());
-            ui.weak("Tip: stop a recording with its hotkey so no mouse click is recorded.");
-        });
-
-        // persist settings whenever they change
-        let json = serde_json::to_string(&s.cfg).unwrap_or_default();
-        if json != self.last_cfg {
-            let _ = save_config(&s.cfg);
-            self.last_cfg = json;
+            "--no-gui" => o.no_gui = true,
+            "-f" | "--file" => o.file = Some(it.next().context("--file needs a path")?),
+            "-l" | "--loops" => {
+                o.loops = Some(it.next().context("--loops needs a number (0 = forever)")?.parse()?)
+            }
+            "-s" | "--speed" => {
+                o.speed = Some(it.next().context("--speed needs a number")?.parse()?)
+            }
+            other => bail!("unknown option {other} (try --help)"),
         }
     }
+    Ok(o)
 }
 
-// ---- main ------------------------------------------------------------------
+/// Only one WayTask at a time, otherwise both would react to every hotkey.
+fn single_instance() -> Result<fs::File> {
+    use std::os::fd::AsRawFd;
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let f = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join("waytask.lock"))
+        .context("cannot create the lock file")?;
+    // SAFETY: plain flock(2) call on a file descriptor we own
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        bail!("WayTask is already running");
+    }
+    Ok(f)
+}
+
 fn main() -> Result<()> {
-    let cfg = load_config();
-    let (tx, rx) = mpsc::channel::<Msg>();
+    let opts = parse_args()?;
+    let _lock = single_instance()?;
 
-    // Open the physical devices BEFORE creating the virtual one so we never read ourselves.
-    let mut watching = 0;
-    for (path, dev) in evdev::enumerate() {
-        let name = dev.name().unwrap_or("?").to_string();
-        if name.starts_with(VDEV_NAME) {
-            continue;
-        }
-        let kb = dev.supported_keys().map_or(false, |k| k.contains(Key::KEY_A));
-        let mouse = dev
-            .supported_relative_axes()
-            .map_or(false, |r| r.contains(RelativeAxisType::REL_X));
-        if kb || mouse {
-            eprintln!("watching {}  ({name})", path.display());
-            spawn_reader(dev, tx.clone());
-            watching += 1;
-        }
+    let (mut cfg, note) = load_config();
+    if let Some(f) = opts.file.clone() {
+        cfg.macro_file = f;
     }
-    if watching == 0 {
+    if let Some(l) = opts.loops {
+        cfg.infinite = l == 0;
+        cfg.loops = l;
+    }
+    if let Some(s) = opts.speed {
+        cfg.speed = s;
+    }
+    cfg.clamp();
+
+    let (tx, rx) = mpsc::channel::<Msg>();
+    let known: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
+    if scan(&tx, &known) == 0 {
         bail!("no readable keyboard/mouse in /dev/input - are you in the `input` group? (see README)");
+    }
+    {
+        // hotplug: look for new keyboards/mice every two seconds
+        let (tx, known) = (tx.clone(), known.clone());
+        thread::spawn(move || loop {
+            thread::sleep(Duration::from_secs(2));
+            scan(&tx, &known);
+        });
     }
 
     let vdev = Arc::new(Mutex::new(make_vdev()?));
     thread::sleep(Duration::from_millis(500)); // let the compositor notice the new device
 
-    let frames = load_macro(&cfg.macro_file).unwrap_or_default();
-    let last_cfg = serde_json::to_string(&cfg).unwrap_or_default();
+    let mut msg = note.unwrap_or_else(|| "Ready".to_string());
+    let frames = match load_macro(&cfg.macro_file) {
+        Ok((f, dropped)) => {
+            if dropped > 0 {
+                msg = format!("Loaded macro; ignored {dropped} unsupported events");
+            }
+            f
+        }
+        Err(_) => Vec::new(),
+    };
+    let banner = format!(
+        "WayTask: record = {}, play = {}",
+        cfg.binds.record.label(),
+        cfg.binds.play.label()
+    );
     let shared = Arc::new(Mutex::new(Shared {
         cfg,
         frames: Arc::new(frames),
         status: Status::Idle,
         iter: 0,
         capture: None,
-        msg: "Ready".into(),
+        msg,
     }));
 
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("WayTask")
-            .with_app_id("waytask")
-            .with_inner_size([440.0, 540.0]),
-        ..Default::default()
-    };
+    #[cfg(feature = "gui")]
+    {
+        if !opts.no_gui {
+            return gui::run(shared, tx, rx, vdev);
+        }
+    }
 
-    eframe::run_native(
-        "WayTask",
-        options,
-        Box::new(move |cc| {
-            let engine = Engine {
-                shared: shared.clone(),
-                vdev,
-                ctx: cc.egui_ctx.clone(),
-                held: HashSet::new(),
-                rec: None,
-                pending_play: None,
-                stop: Arc::new(AtomicBool::new(false)),
-            };
-            thread::spawn(move || engine.run(rx));
-            Ok(Box::new(App { shared, tx, last_cfg }))
-        }),
-    )
-    .map_err(|e| anyhow!("{e}"))
+    eprintln!("{banner}  (no window; Ctrl+C to quit)");
+    let _keep_alive = tx; // keep the channel open
+    Engine::new(shared, vdev, Arc::new(|| {}), true).run(rx);
+    Ok(())
+}
+
+// ---- tests -----------------------------------------------------------------
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_drops_bad_events_and_caps_gaps() {
+        let f = vec![
+            Frame { t: 5_000_000, e: vec![(EV_KEY, 30, 1), (EV_KEY, 30, 5), (0x03, 0, 1)] },
+            Frame { t: 9_999_000_000_000, e: vec![(EV_KEY, 30, 0)] },
+        ];
+        let (out, dropped) = sanitize(f);
+        assert_eq!(dropped, 2);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].t, 0);
+        assert_eq!(out[1].t, MAX_GAP_US);
+    }
+
+    #[test]
+    fn bind_matching_is_exact() {
+        let b = Bind { ctrl: true, shift: false, alt: false, meta: false, key: KEY_R };
+        let mut held: HashSet<u16> = [29u16].into_iter().collect();
+        assert!(b.hit(&held, KEY_R));
+        held.insert(42); // extra Shift
+        assert!(!b.hit(&held, KEY_R));
+    }
+
+    #[test]
+    fn finish_trims_stop_chord() {
+        let mut r = Recording::new(0);
+        r.push(1_000_000, &[(EV_KEY, 30, 1)]); // A down
+        r.push(1_050_000, &[(EV_KEY, 30, 0)]); // A up
+        r.push(3_000_000, &[(EV_KEY, 29, 1)]); // Ctrl down: start of the stop chord
+        let held: HashSet<u16> = [29u16].into_iter().collect();
+        let out = r.finish(&held, 3_100_000, false);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].t, 0);
+    }
+
+    #[test]
+    fn finish_keeps_a_long_held_modifier() {
+        let mut r = Recording::new(0);
+        r.push(1_000_000, &[(EV_KEY, 29, 1)]); // Ctrl held on purpose
+        r.push(1_100_000, &[(EV_KEY, 46, 1)]); // C down
+        r.push(1_150_000, &[(EV_KEY, 46, 0)]);
+        let held: HashSet<u16> = [29u16].into_iter().collect();
+        let out = r.finish(&held, 9_000_000, false); // stop chord 8 s later
+        assert_eq!(out.len(), 4); // 3 frames + the Ctrl release added at the end
+    }
 }
